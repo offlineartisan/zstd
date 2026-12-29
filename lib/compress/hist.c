@@ -23,6 +23,19 @@
 #define HIST_FAST_THRESHOLD 500
 #else
 #define HIST_FAST_THRESHOLD 1500
+/* Compact 8x64 U16 tables cost 4x less zeroing and merging than 4x256 U32
+ * tables, lowering the crossover against HIST_count_simple for small
+ * alphabets (such as sequence codes with maxSymbolValue < 64). */
+#define HIST_FAST_SMALL_SYM_THRESHOLD 500
+/* Maximum input length for 8-way U16 striped counting in HIST_WKSP_SIZE
+ * (4096 bytes = 8 * 256 * sizeof(U16)).
+ * The 16-byte loop runs k = floor((sourceSize - 4) / 16) <= 16375 iterations
+ * (<= 32750 increments per table T0..T7) and the scalar tail adds <= 19 bytes
+ * to T0 alone, so T0[s] <= 32767, T1..T7[s] <= 32750, every pairwise U16 sum
+ * satisfies T_a[s] + T_b[s] <= 65517 <= 65535 (no U16 wraparound), and every
+ * final symbol count satisfies sum <= 262016 < 2^31 (signed S32 max is exact
+ * for SSE2). */
+#define HIST_U16_MAX_SIZE 262016U
 #endif
 
 
@@ -351,8 +364,330 @@ static size_t HIST_count_sve2(unsigned* count, unsigned* maxSymbolValuePtr,
 }
 #endif
 
+#if !defined(ZSTD_ARCH_ARM_SVE2)
+/* Merge 8 contiguous U16 tables of length tableSize (64 or 256) into a
+ * disjoint U32 destination array dst[0..tableSize-1] and return the maximum
+ * bin count. Caller guarantees pairwise sums fit in U16 and total <= 262016. */
+static unsigned HIST_merge8_u16_to_u32(unsigned* const dst,
+                                       const U16* const tables,
+                                       size_t const tableSize)
+{
+    const U16* const t0 = tables;
+    const U16* const t1 = t0 + tableSize;
+    const U16* const t2 = t1 + tableSize;
+    const U16* const t3 = t2 + tableSize;
+    const U16* const t4 = t3 + tableSize;
+    const U16* const t5 = t4 + tableSize;
+    const U16* const t6 = t5 + tableSize;
+    const U16* const t7 = t6 + tableSize;
+    size_t s;
+#if defined(ZSTD_ARCH_X86_AVX2)
+    __m256i vmax = _mm256_setzero_si256();
+    for (s = 0; s < tableSize; s += 8) {
+        __m128i const p01 = _mm_add_epi16(
+            _mm_loadu_si128((const __m128i*)(const void*)(t0 + s)),
+            _mm_loadu_si128((const __m128i*)(const void*)(t1 + s)));
+        __m128i const p23 = _mm_add_epi16(
+            _mm_loadu_si128((const __m128i*)(const void*)(t2 + s)),
+            _mm_loadu_si128((const __m128i*)(const void*)(t3 + s)));
+        __m128i const p45 = _mm_add_epi16(
+            _mm_loadu_si128((const __m128i*)(const void*)(t4 + s)),
+            _mm_loadu_si128((const __m128i*)(const void*)(t5 + s)));
+        __m128i const p67 = _mm_add_epi16(
+            _mm_loadu_si128((const __m128i*)(const void*)(t6 + s)),
+            _mm_loadu_si128((const __m128i*)(const void*)(t7 + s)));
+        __m256i const s03 = _mm256_add_epi32(_mm256_cvtepu16_epi32(p01),
+                                             _mm256_cvtepu16_epi32(p23));
+        __m256i const s47 = _mm256_add_epi32(_mm256_cvtepu16_epi32(p45),
+                                             _mm256_cvtepu16_epi32(p67));
+        __m256i const sum = _mm256_add_epi32(s03, s47);
+        _mm256_storeu_si256((__m256i*)(void*)(dst + s), sum);
+        vmax = _mm256_max_epu32(vmax, sum);
+    }
+    {   __m128i m128 = _mm_max_epu32(_mm256_castsi256_si128(vmax),
+                                      _mm256_extracti128_si256(vmax, 1));
+        m128 = _mm_max_epu32(m128, _mm_shuffle_epi32(m128, _MM_SHUFFLE(1, 0, 3, 2)));
+        m128 = _mm_max_epu32(m128, _mm_shuffle_epi32(m128, _MM_SHUFFLE(2, 3, 0, 1)));
+        return (unsigned)_mm_cvtsi128_si32(m128);
+    }
+#elif defined(ZSTD_ARCH_X86_SSE2)
+    __m128i const zero = _mm_setzero_si128();
+    __m128i vmax = zero;
+    for (s = 0; s < tableSize; s += 8) {
+        __m128i const p01 = _mm_add_epi16(
+            _mm_loadu_si128((const __m128i*)(const void*)(t0 + s)),
+            _mm_loadu_si128((const __m128i*)(const void*)(t1 + s)));
+        __m128i const p23 = _mm_add_epi16(
+            _mm_loadu_si128((const __m128i*)(const void*)(t2 + s)),
+            _mm_loadu_si128((const __m128i*)(const void*)(t3 + s)));
+        __m128i const p45 = _mm_add_epi16(
+            _mm_loadu_si128((const __m128i*)(const void*)(t4 + s)),
+            _mm_loadu_si128((const __m128i*)(const void*)(t5 + s)));
+        __m128i const p67 = _mm_add_epi16(
+            _mm_loadu_si128((const __m128i*)(const void*)(t6 + s)),
+            _mm_loadu_si128((const __m128i*)(const void*)(t7 + s)));
+        __m128i const lo03 = _mm_add_epi32(_mm_unpacklo_epi16(p01, zero),
+                                           _mm_unpacklo_epi16(p23, zero));
+        __m128i const lo47 = _mm_add_epi32(_mm_unpacklo_epi16(p45, zero),
+                                           _mm_unpacklo_epi16(p67, zero));
+        __m128i const sumLo = _mm_add_epi32(lo03, lo47);
+        __m128i const hi03 = _mm_add_epi32(_mm_unpackhi_epi16(p01, zero),
+                                           _mm_unpackhi_epi16(p23, zero));
+        __m128i const hi47 = _mm_add_epi32(_mm_unpackhi_epi16(p45, zero),
+                                           _mm_unpackhi_epi16(p67, zero));
+        __m128i const sumHi = _mm_add_epi32(hi03, hi47);
+        __m128i gtLo, gtHi;
+        _mm_storeu_si128((__m128i*)(void*)(dst + s), sumLo);
+        _mm_storeu_si128((__m128i*)(void*)(dst + s + 4), sumHi);
+        /* Every sum <= HIST_U16_MAX_SIZE < 2^31, so signed compare is exact. */
+        gtLo = _mm_cmpgt_epi32(sumLo, vmax);
+        vmax = _mm_or_si128(_mm_and_si128(gtLo, sumLo), _mm_andnot_si128(gtLo, vmax));
+        gtHi = _mm_cmpgt_epi32(sumHi, vmax);
+        vmax = _mm_or_si128(_mm_and_si128(gtHi, sumHi), _mm_andnot_si128(gtHi, vmax));
+    }
+    {   __m128i shuf = _mm_shuffle_epi32(vmax, _MM_SHUFFLE(1, 0, 3, 2));
+        __m128i gt = _mm_cmpgt_epi32(shuf, vmax);
+        vmax = _mm_or_si128(_mm_and_si128(gt, shuf), _mm_andnot_si128(gt, vmax));
+        shuf = _mm_shuffle_epi32(vmax, _MM_SHUFFLE(2, 3, 0, 1));
+        gt = _mm_cmpgt_epi32(shuf, vmax);
+        vmax = _mm_or_si128(_mm_and_si128(gt, shuf), _mm_andnot_si128(gt, vmax));
+        return (unsigned)_mm_cvtsi128_si32(vmax);
+    }
+#else
+    unsigned max = 0;
+    for (s = 0; s < tableSize; s++) {
+        unsigned const sum = ((unsigned)t0[s] + (unsigned)t1[s])
+                           + ((unsigned)t2[s] + (unsigned)t3[s])
+                           + ((unsigned)t4[s] + (unsigned)t5[s])
+                           + ((unsigned)t6[s] + (unsigned)t7[s]);
+        dst[s] = sum;
+        if (sum > max) max = sum;
+    }
+    return max;
+#endif
+}
+
+/* Two-stage in-workspace merge of 8x256 U16 tables occupying workSpace[0..1023]
+ * into workSpace[0..255] (U32):
+ * Stage 1 folds T0..T3 into T4..T7 (upper 2048 bytes); each pairwise sum fits
+ * in U16 (<= 65517). Stage 2 widens T4..T7 to U32 and writes workSpace[0..255]
+ * (lower 1024 bytes), disjoint from T4..T7. */
+static unsigned HIST_merge8_u16_inplace_wksp(void* const workSpace)
+{
+    U32* const dst32 = (U32*)workSpace;
+    U16* const t0 = (U16*)workSpace;
+    U16* const t1 = t0 + 256;
+    U16* const t2 = t1 + 256;
+    U16* const t3 = t2 + 256;
+    U16* const t4 = t3 + 256;
+    U16* const t5 = t4 + 256;
+    U16* const t6 = t5 + 256;
+    U16* const t7 = t6 + 256;
+    size_t s;
+#if defined(ZSTD_ARCH_X86_AVX2)
+    __m256i vmax = _mm256_setzero_si256();
+    for (s = 0; s < 256; s += 16) {
+        _mm256_storeu_si256((__m256i*)(void*)(t4 + s), _mm256_add_epi16(
+            _mm256_loadu_si256((const __m256i*)(const void*)(t4 + s)),
+            _mm256_loadu_si256((const __m256i*)(const void*)(t0 + s))));
+        _mm256_storeu_si256((__m256i*)(void*)(t5 + s), _mm256_add_epi16(
+            _mm256_loadu_si256((const __m256i*)(const void*)(t5 + s)),
+            _mm256_loadu_si256((const __m256i*)(const void*)(t1 + s))));
+        _mm256_storeu_si256((__m256i*)(void*)(t6 + s), _mm256_add_epi16(
+            _mm256_loadu_si256((const __m256i*)(const void*)(t6 + s)),
+            _mm256_loadu_si256((const __m256i*)(const void*)(t2 + s))));
+        _mm256_storeu_si256((__m256i*)(void*)(t7 + s), _mm256_add_epi16(
+            _mm256_loadu_si256((const __m256i*)(const void*)(t7 + s)),
+            _mm256_loadu_si256((const __m256i*)(const void*)(t3 + s))));
+    }
+    for (s = 0; s < 256; s += 8) {
+        __m256i const v4 = _mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i*)(const void*)(t4 + s)));
+        __m256i const v5 = _mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i*)(const void*)(t5 + s)));
+        __m256i const v6 = _mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i*)(const void*)(t6 + s)));
+        __m256i const v7 = _mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i*)(const void*)(t7 + s)));
+        __m256i const sum = _mm256_add_epi32(_mm256_add_epi32(v4, v5), _mm256_add_epi32(v6, v7));
+        _mm256_storeu_si256((__m256i*)(void*)(dst32 + s), sum);
+        vmax = _mm256_max_epu32(vmax, sum);
+    }
+    {   __m128i m128 = _mm_max_epu32(_mm256_castsi256_si128(vmax),
+                                      _mm256_extracti128_si256(vmax, 1));
+        m128 = _mm_max_epu32(m128, _mm_shuffle_epi32(m128, _MM_SHUFFLE(1, 0, 3, 2)));
+        m128 = _mm_max_epu32(m128, _mm_shuffle_epi32(m128, _MM_SHUFFLE(2, 3, 0, 1)));
+        return (unsigned)_mm_cvtsi128_si32(m128);
+    }
+#elif defined(ZSTD_ARCH_X86_SSE2)
+    __m128i const zero = _mm_setzero_si128();
+    __m128i vmax = zero;
+    for (s = 0; s < 256; s += 8) {
+        _mm_storeu_si128((__m128i*)(void*)(t4 + s), _mm_add_epi16(
+            _mm_loadu_si128((const __m128i*)(const void*)(t4 + s)),
+            _mm_loadu_si128((const __m128i*)(const void*)(t0 + s))));
+        _mm_storeu_si128((__m128i*)(void*)(t5 + s), _mm_add_epi16(
+            _mm_loadu_si128((const __m128i*)(const void*)(t5 + s)),
+            _mm_loadu_si128((const __m128i*)(const void*)(t1 + s))));
+        _mm_storeu_si128((__m128i*)(void*)(t6 + s), _mm_add_epi16(
+            _mm_loadu_si128((const __m128i*)(const void*)(t6 + s)),
+            _mm_loadu_si128((const __m128i*)(const void*)(t2 + s))));
+        _mm_storeu_si128((__m128i*)(void*)(t7 + s), _mm_add_epi16(
+            _mm_loadu_si128((const __m128i*)(const void*)(t7 + s)),
+            _mm_loadu_si128((const __m128i*)(const void*)(t3 + s))));
+    }
+    for (s = 0; s < 256; s += 8) {
+        __m128i const p4 = _mm_loadu_si128((const __m128i*)(const void*)(t4 + s));
+        __m128i const p5 = _mm_loadu_si128((const __m128i*)(const void*)(t5 + s));
+        __m128i const p6 = _mm_loadu_si128((const __m128i*)(const void*)(t6 + s));
+        __m128i const p7 = _mm_loadu_si128((const __m128i*)(const void*)(t7 + s));
+        __m128i const sumLo = _mm_add_epi32(
+            _mm_add_epi32(_mm_unpacklo_epi16(p4, zero), _mm_unpacklo_epi16(p5, zero)),
+            _mm_add_epi32(_mm_unpacklo_epi16(p6, zero), _mm_unpacklo_epi16(p7, zero)));
+        __m128i const sumHi = _mm_add_epi32(
+            _mm_add_epi32(_mm_unpackhi_epi16(p4, zero), _mm_unpackhi_epi16(p5, zero)),
+            _mm_add_epi32(_mm_unpackhi_epi16(p6, zero), _mm_unpackhi_epi16(p7, zero)));
+        __m128i gtLo, gtHi;
+        _mm_storeu_si128((__m128i*)(void*)(dst32 + s), sumLo);
+        _mm_storeu_si128((__m128i*)(void*)(dst32 + s + 4), sumHi);
+        gtLo = _mm_cmpgt_epi32(sumLo, vmax);
+        vmax = _mm_or_si128(_mm_and_si128(gtLo, sumLo), _mm_andnot_si128(gtLo, vmax));
+        gtHi = _mm_cmpgt_epi32(sumHi, vmax);
+        vmax = _mm_or_si128(_mm_and_si128(gtHi, sumHi), _mm_andnot_si128(gtHi, vmax));
+    }
+    {   __m128i shuf = _mm_shuffle_epi32(vmax, _MM_SHUFFLE(1, 0, 3, 2));
+        __m128i gt = _mm_cmpgt_epi32(shuf, vmax);
+        vmax = _mm_or_si128(_mm_and_si128(gt, shuf), _mm_andnot_si128(gt, vmax));
+        shuf = _mm_shuffle_epi32(vmax, _MM_SHUFFLE(2, 3, 0, 1));
+        gt = _mm_cmpgt_epi32(shuf, vmax);
+        vmax = _mm_or_si128(_mm_and_si128(gt, shuf), _mm_andnot_si128(gt, vmax));
+        return (unsigned)_mm_cvtsi128_si32(vmax);
+    }
+#else
+    unsigned max = 0;
+    for (s = 0; s < 256; s++) {
+        t4[s] = (U16)(t4[s] + t0[s]);
+        t5[s] = (U16)(t5[s] + t1[s]);
+        t6[s] = (U16)(t6[s] + t2[s]);
+        t7[s] = (U16)(t7[s] + t3[s]);
+    }
+    for (s = 0; s < 256; s++) {
+        U32 const sum = (U32)t4[s] + (U32)t5[s] + (U32)t6[s] + (U32)t7[s];
+        /* Use MEM_write32 (memcpy) so strict-aliasing cannot reorder U32 stores
+         * ahead of the U16 reads of t0..t3 in Stage 1 above. */
+        MEM_write32(dst32 + s, sum);
+        if (sum > max) max = sum;
+    }
+    return max;
+#endif
+}
+
+/* 8-way U16 striped counting for 0 < sourceSize <= HIST_U16_MAX_SIZE.
+ * Fits in the existing 4096-byte HIST_WKSP_SIZE with zero extra stack:
+ * - For trusted small alphabets (maxSymLimit < 64), uses compact 8x64 U16
+ *   tables at byte offset 1024..2047, disjoint from workSpace[0..63].
+ * - Otherwise uses full 8x256 U16 tables across workSpace (4096 B). */
+static size_t HIST_count_parallel_u16_wksp(unsigned* count, unsigned* maxSymbolValuePtr,
+                                           const void* source, size_t sourceSize,
+                                           HIST_checkInput_e check,
+                                           void* const workSpace)
+{
+    const BYTE* ip = (const BYTE*)source;
+    const BYTE* const iend = ip + sourceSize;
+    unsigned const maxSymLimit = *maxSymbolValuePtr;
+    size_t const countSize = (maxSymLimit + 1) * sizeof(*count);
+    int const compact = (check == trustInput) && (maxSymLimit < 64);
+    size_t const tableSize = compact ? 64 : 256;
+    U32* const wksp32 = (U32*)workSpace;
+    /* Place compact 8x64 tables at byte offset 1024..2047 so wksp32[0..63]
+     * remains disjoint as the merge buffer even when count == workSpace. */
+    U16* const tables = compact ? ((U16*)workSpace + 512) : (U16*)workSpace;
+    U16* const T0 = tables;
+    U16* const T1 = T0 + tableSize;
+    U16* const T2 = T1 + tableSize;
+    U16* const T3 = T2 + tableSize;
+    U16* const T4 = T3 + tableSize;
+    U16* const T5 = T4 + tableSize;
+    U16* const T6 = T5 + tableSize;
+    U16* const T7 = T6 + tableSize;
+    unsigned max;
+
+    assert(sourceSize > 0 && sourceSize <= HIST_U16_MAX_SIZE);
+    assert(maxSymLimit <= 255);
+    ZSTD_memset(tables, 0, 8 * tableSize * sizeof(U16));
+
+    /* by stripes of 16 bytes across 8 independent U16 tables */
+    if (sourceSize >= 20) {
+        U32 cached = MEM_read32(ip); ip += 4;
+        while (ip < iend - 15) {
+            U32 c = cached; cached = MEM_read32(ip); ip += 4;
+            assert(!compact || ((BYTE)c <= maxSymLimit && (BYTE)(c>>8) <= maxSymLimit
+                             && (BYTE)(c>>16) <= maxSymLimit && (c>>24) <= maxSymLimit));
+            T0[(BYTE) c     ]++;
+            T1[(BYTE)(c>>8) ]++;
+            T2[(BYTE)(c>>16)]++;
+            T3[       c>>24 ]++;
+            c = cached; cached = MEM_read32(ip); ip += 4;
+            assert(!compact || ((BYTE)c <= maxSymLimit && (BYTE)(c>>8) <= maxSymLimit
+                             && (BYTE)(c>>16) <= maxSymLimit && (c>>24) <= maxSymLimit));
+            T4[(BYTE) c     ]++;
+            T5[(BYTE)(c>>8) ]++;
+            T6[(BYTE)(c>>16)]++;
+            T7[       c>>24 ]++;
+            c = cached; cached = MEM_read32(ip); ip += 4;
+            assert(!compact || ((BYTE)c <= maxSymLimit && (BYTE)(c>>8) <= maxSymLimit
+                             && (BYTE)(c>>16) <= maxSymLimit && (c>>24) <= maxSymLimit));
+            T0[(BYTE) c     ]++;
+            T1[(BYTE)(c>>8) ]++;
+            T2[(BYTE)(c>>16)]++;
+            T3[       c>>24 ]++;
+            c = cached; cached = MEM_read32(ip); ip += 4;
+            assert(!compact || ((BYTE)c <= maxSymLimit && (BYTE)(c>>8) <= maxSymLimit
+                             && (BYTE)(c>>16) <= maxSymLimit && (c>>24) <= maxSymLimit));
+            T4[(BYTE) c     ]++;
+            T5[(BYTE)(c>>8) ]++;
+            T6[(BYTE)(c>>16)]++;
+            T7[       c>>24 ]++;
+        }
+        ip -= 4;
+    }
+
+    /* finish last symbols */
+    while (ip < iend) {
+        assert(!compact || *ip <= maxSymLimit);
+        T0[*ip++]++;
+    }
+
+    /* Merge 8xN U16 tables into U32 counts and find max count & maxSymbolValue. */
+    {   size_t const cAddr = (size_t)(const void*)count;
+        size_t const wAddr = (size_t)(const void*)workSpace;
+        int const disjoint = (cAddr - wAddr >= HIST_WKSP_SIZE)
+                          && (wAddr - cAddr >= countSize);
+        if (compact) {
+            unsigned* const merged = (disjoint && maxSymLimit == 63) ? count : wksp32;
+            unsigned maxSymbolValue = maxSymLimit;
+            max = HIST_merge8_u16_to_u32(merged, tables, 64);
+            while (!merged[maxSymbolValue]) maxSymbolValue--;
+            *maxSymbolValuePtr = maxSymbolValue;
+            if ((const void*)merged != (const void*)count)
+                ZSTD_memmove(count, merged, countSize);
+        } else if (disjoint && check == trustInput && maxSymLimit == 255) {
+            unsigned maxSymbolValue = 255;
+            max = HIST_merge8_u16_to_u32(count, tables, 256);
+            while (!count[maxSymbolValue]) maxSymbolValue--;
+            *maxSymbolValuePtr = maxSymbolValue;
+        } else {
+            unsigned maxSymbolValue = 255;
+            max = HIST_merge8_u16_inplace_wksp(workSpace);
+            while (!wksp32[maxSymbolValue]) maxSymbolValue--;
+            if (check && maxSymbolValue > maxSymLimit) return ERROR(maxSymbolValue_tooSmall);
+            *maxSymbolValuePtr = maxSymbolValue;
+            if ((const void*)wksp32 != (const void*)count)
+                ZSTD_memmove(count, wksp32, countSize);
+        }
+    }
+    return (size_t)max;
+}
+#endif
+
 /* HIST_count_parallel_wksp() :
- * store histogram into 4 intermediate tables, recombined at the end.
+ * store histogram into intermediate tables, recombined at the end.
  * this design makes better use of OoO cpus,
  * and is noticeably faster when some values are heavily repeated.
  * But it needs some additional workspace for intermediate tables.
@@ -363,13 +698,13 @@ static UNUSED_ATTR
 size_t HIST_count_parallel_wksp(unsigned* count, unsigned* maxSymbolValuePtr,
                                 const void* source, size_t sourceSize,
                                 HIST_checkInput_e check,
-                                U32* const workSpace)
+                                void* const workSpace)
 {
     const BYTE* ip = (const BYTE*)source;
     const BYTE* const iend = ip+sourceSize;
     size_t const countSize = (*maxSymbolValuePtr + 1) * sizeof(*count);
     unsigned max=0;
-    U32* const Counting1 = workSpace;
+    U32* const Counting1 = (U32*)workSpace;
     U32* const Counting2 = Counting1 + 256;
     U32* const Counting3 = Counting2 + 256;
     U32* const Counting4 = Counting3 + 256;
@@ -381,6 +716,12 @@ size_t HIST_count_parallel_wksp(unsigned* count, unsigned* maxSymbolValuePtr,
         *maxSymbolValuePtr = 0;
         return 0;
     }
+#if !defined(ZSTD_ARCH_ARM_SVE2)
+    if (sourceSize <= HIST_U16_MAX_SIZE) {
+        return HIST_count_parallel_u16_wksp(count, maxSymbolValuePtr,
+                                            source, sourceSize, check, workSpace);
+    }
+#endif
     ZSTD_memset(workSpace, 0, 4*256*sizeof(unsigned));
 
     /* by stripes of 16 bytes */
@@ -437,16 +778,22 @@ size_t HIST_countFast_wksp(unsigned* count, unsigned* maxSymbolValuePtr,
                           const void* source, size_t sourceSize,
                           void* workSpace, size_t workSpaceSize)
 {
+#if defined(ZSTD_ARCH_ARM_SVE2)
     if (sourceSize < HIST_FAST_THRESHOLD) /* heuristic threshold */
         return HIST_count_simple(count, maxSymbolValuePtr, source, sourceSize);
-#if defined(ZSTD_ARCH_ARM_SVE2)
     (void)workSpace;
     (void)workSpaceSize;
     return HIST_count_sve2(count, maxSymbolValuePtr, source, sourceSize, trustInput);
 #else
+    {   size_t const threshold = (*maxSymbolValuePtr < 64)
+            ? HIST_FAST_SMALL_SYM_THRESHOLD
+            : HIST_FAST_THRESHOLD;
+        if (sourceSize < threshold) /* heuristic threshold */
+            return HIST_count_simple(count, maxSymbolValuePtr, source, sourceSize);
+    }
     if ((size_t)workSpace & 3) return ERROR(GENERIC);  /* must be aligned on 4-bytes boundaries */
     if (workSpaceSize < HIST_WKSP_SIZE) return ERROR(workSpace_tooSmall);
-    return HIST_count_parallel_wksp(count, maxSymbolValuePtr, source, sourceSize, trustInput, (U32*)workSpace);
+    return HIST_count_parallel_wksp(count, maxSymbolValuePtr, source, sourceSize, trustInput, workSpace);
 #endif
 }
 
@@ -464,7 +811,7 @@ size_t HIST_count_wksp(unsigned* count, unsigned* maxSymbolValuePtr,
     if ((size_t)workSpace & 3) return ERROR(GENERIC);  /* must be aligned on 4-bytes boundaries */
     if (workSpaceSize < HIST_WKSP_SIZE) return ERROR(workSpace_tooSmall);
     if (*maxSymbolValuePtr < 255)
-        return HIST_count_parallel_wksp(count, maxSymbolValuePtr, source, sourceSize, checkMaxSymbolValue, (U32*)workSpace);
+        return HIST_count_parallel_wksp(count, maxSymbolValuePtr, source, sourceSize, checkMaxSymbolValue, workSpace);
 #endif
     *maxSymbolValuePtr = 255;
     return HIST_countFast_wksp(count, maxSymbolValuePtr, source, sourceSize, workSpace, workSpaceSize);

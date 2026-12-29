@@ -1969,12 +1969,14 @@ static void test_histCountOverflowCase(const BYTE* source, size_t sourceSize,
 
 static void test_histCountOverflow(unsigned testNb)
 {
-    /* The SVE2 histogram counts in chunks of 65520 bytes. Cover the sizes
-     * around 1 and 2 chunks, 16-bit wraparound, and a 4-chunk input. */
+    /* Cover SVE2 chunk boundaries (65520), 16-bit wraparound (65536),
+     * 8-way U16 striped boundaries (262016 = 8 * 32752), small-alphabet
+     * fast thresholds (499..501), short tail sizes, and overlapping count/workspace. */
     static const size_t sizes[] = {
-        65519, 65520, 65521, 65536, 131040, 131041, 131072, 196625
+        499, 500, 501, 65519, 65520, 65521, 65536, 131040, 131041, 131072,
+        196625, 262003, 262015, 262016, 262017, 262144
     };
-    static const unsigned symbols[] = { 0, 63, 64, 159, 160, 255 };
+    static const unsigned symbols[] = { 0, 31, 35, 52, 63, 64, 159, 160, 255 };
     size_t const capacity = sizes[COUNTOF(sizes) - 1];
     BYTE* const source = (BYTE*)malloc(capacity);
     unsigned workspace[HIST_WKSP_SIZE_U32];
@@ -2010,17 +2012,76 @@ static void test_histCountOverflow(unsigned testNb)
     memset(source + 131040, 0, capacity - 131040);
     test_histCountOverflowCase(source, capacity, 255);
 
-    /* A symbol out of range in the last chunk is an error. */
-    {   unsigned count[260];
-        unsigned maxSymbol = 159;
-        memset(source, 1, capacity);
-        source[capacity - 1] = 160;
-        memset(count, 0xFF, sizeof(count));
-        CHECK_EQ(HIST_count_wksp(count, &maxSymbol, source, capacity, workspace, sizeof(workspace)),
-                 ERROR(maxSymbolValue_tooSmall));
-        CHECK_EQ(maxSymbol, 159);
-        for (index = 160; index < COUNTOF(count); ++index)
-            CHECK_EQ(count[index], ~0U);
+    /* Overlapping count == workspace (used by block size estimation) on both
+     * compact (< 64) and full (255) alphabets across U16/U32 boundary. */
+    {   static const size_t overlapSizes[] = { 1, 19, 20, 500, 1500, 4096, 262016, 262017 };
+        static const unsigned overlapMaxSyms[] = { 35, 63, 127, 255 };
+        size_t os, om;
+        for (os = 0; os < COUNTOF(overlapSizes); ++os) {
+            size_t const sz = overlapSizes[os];
+            for (om = 0; om < COUNTOF(overlapMaxSyms); ++om) {
+                unsigned const symLimit = overlapMaxSyms[om];
+                unsigned expected[256] = { 0 };
+                unsigned expMaxSym = 0, expLargest = 0;
+                unsigned fast;
+                for (index = 0; index < sz; ++index) {
+                    BYTE const b = (BYTE)((index * 37 + os * 13) % (symLimit + 1));
+                    source[index] = b;
+                    ++expected[b];
+                    if (b > expMaxSym) expMaxSym = b;
+                    if (expected[b] > expLargest) expLargest = expected[b];
+                }
+                for (fast = 0; fast < 2; ++fast) {
+                    unsigned maxSymbol = symLimit;
+                    size_t result;
+                    memset(workspace, 0xCC, sizeof(workspace));
+                    result = fast
+                        ? HIST_countFast_wksp(workspace, &maxSymbol, source, sz, workspace, sizeof(workspace))
+                        : HIST_count_wksp(workspace, &maxSymbol, source, sz, workspace, sizeof(workspace));
+                    CHECK_EQ(result, expLargest);
+                    CHECK_EQ(maxSymbol, expMaxSym);
+                    for (index = 0; index <= symLimit; ++index)
+                        CHECK_EQ(workspace[index], expected[index]);
+                }
+            }
+        }
+    }
+
+    /* Exact-sized short buffers (1..24 bytes) under HIST_count_wksp must not
+     * over-read past sourceSize (verified under ASan). */
+    {   size_t shortLen;
+        for (shortLen = 1; shortLen <= 24; ++shortLen) {
+            BYTE* const exact = (BYTE*)malloc(shortLen);
+            unsigned count[64];
+            unsigned maxSymbol = 63;
+            size_t result;
+            CHECK(exact != NULL);
+            for (index = 0; index < shortLen; ++index) exact[index] = (BYTE)(index % 7);
+            memset(count, 0xFF, sizeof(count));
+            result = HIST_count_wksp(count, &maxSymbol, exact, shortLen, workspace, sizeof(workspace));
+            CHECK_EQ(result, (shortLen + 6) / 7);
+            CHECK_EQ(maxSymbol, (shortLen >= 7) ? 6U : (unsigned)(shortLen - 1));
+            free(exact);
+        }
+    }
+
+    /* A symbol out of range in the last chunk is an error and must not touch
+     * entries past maxSymbol (tested at both U16 and U32 boundary sizes). */
+    {   static const size_t errSizes[] = { 262016, 262017 };
+        size_t es;
+        for (es = 0; es < COUNTOF(errSizes); ++es) {
+            size_t const errLen = errSizes[es];
+            unsigned count[260];
+            unsigned maxSymbol = 159;
+            memset(source, 1, errLen);
+            source[errLen - 1] = 160;
+            memset(count, 0xFF, sizeof(count));
+            CHECK_EQ(HIST_count_wksp(count, &maxSymbol, source, errLen, workspace, sizeof(workspace)),
+                     ERROR(maxSymbolValue_tooSmall));
+            CHECK_EQ(maxSymbol, 159);
+            for (index = 160; index < COUNTOF(count); ++index)
+                CHECK_EQ(count[index], ~0U);
+        }
     }
     free(source);
     DISPLAYLEVEL(3, "OK \n");
